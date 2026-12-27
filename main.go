@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,18 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
+
+// version diisi saat build rilis lewat -ldflags "-X main.version=...".
+var version = "dev"
+
+// openDir membuka folder di file manager sesuai OS.
+func openDir(dir string) {
+	name := map[string]string{"darwin": "open", "windows": "explorer"}[runtime.GOOS]
+	if name == "" {
+		name = "xdg-open"
+	}
+	exec.Command(name, dir).Start()
+}
 
 type session struct {
 	ID      string
@@ -185,7 +198,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					c.Dir = sel.Cwd
 					return m, tea.ExecProcess(c, func(error) tea.Msg { return nil })
 				case "o": // buka direktori di Finder
-					exec.Command("open", sel.Cwd).Start()
+					openDir(sel.Cwd)
 					return m, nil
 				}
 			}
@@ -202,7 +215,12 @@ func (m model) View() string { return m.l.View() }
 
 func main() {
 	plain := flag.Bool("print", false, "cetak sebagai teks, tanpa TUI")
+	ver := flag.Bool("version", false, "tampilkan versi")
 	flag.Parse()
+	if *ver {
+		fmt.Println("cchat", version)
+		return
+	}
 	sessions := load()
 	if *plain {
 		for _, s := range sessions {
