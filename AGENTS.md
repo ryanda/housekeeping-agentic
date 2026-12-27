@@ -12,7 +12,15 @@ go vet ./...             # cek statis
 ./cchat -print           # cetak teks tanpa TUI (berguna untuk tes/debug, tidak butuh terminal interaktif)
 ```
 
-Tidak ada test otomatis. Verifikasi parsing lewat `./cchat -print`.
+```
+go test -race ./...      # unit test (parse, filter noise, urutan, baris besar, path relatif)
+```
+
+Setelah mengubah parsing, jalankan juga `./cchat -print` terhadap data asli dan pastikan tidak ada `<system-reminder>`/`<command-` yang bocor.
+
+## Rilis
+
+Push tag `v*` memicu `.github/workflows/release.yml`: test, build 5 platform (`CGO_ENABLED=0`, versi lewat `-X main.version`), lalu `gh release create`. Jangan buat tag tanpa izin user; tag dan release bersifat publik.
 
 ## Struktur
 
@@ -34,7 +42,7 @@ Seluruh kode ada di `main.go` (satu paket, sengaja sederhana):
 ## Perilaku aksi
 
 - `enter`: `claude --resume <id>` dengan `cmd.Dir = cwd` sesi lewat `tea.ExecProcess`. Folder yang sudah hilang (mis. scratch workspace desktop) akan gagal.
-- `o`: `open <cwd>` (macOS Finder).
+- `o`: buka `cwd` di file manager (`open` / `explorer` / `xdg-open`, lihat `openDir`).
 - Program tidak bisa mengubah direktori shell pemanggil; `cd` butuh fungsi shell yang membungkus output program.
 
 ## Catatan
