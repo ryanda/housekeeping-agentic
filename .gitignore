@@ -1,0 +1,16 @@
+# binary hasil build
+cchat
+
+# macOS & editor
+.DS_Store
+.idea/
+.vscode/
+
+# lokal Claude Code
+.claude/settings.local.json
+
+# data sesi pribadi, jangan sampai ter-commit
+*.jsonl
+
+# screenshot lokal
+ss/
