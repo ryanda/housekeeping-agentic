@@ -1,22 +1,19 @@
-// cchat: TUI untuk melihat semua sesi chat Claude Code lintas folder.
+// cchat: TUI untuk melihat, mencari, dan loncat ke folder sesi agent coding di semua folder.
 package main
 
 import (
-	"bufio"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -33,22 +30,22 @@ func openDir(dir string) {
 	exec.Command(name, dir).Start()
 }
 
-type session struct {
-	ID      string
-	Cwd     string
-	Dir     string // nama direktori
-	Rel     string // path relatif dari ~
-	Last    time.Time
-	Message string
+func (s session) FilterValue() string {
+	return s.Tool + " " + s.Dir + " " + s.Rel + " " + s.Title + " " + s.Message
+}
+func heading(s session) string {
+	info := s.Tool + "  ·  " + s.Rel + "  ·  " + ago(s.Last) + " (" + s.Last.Local().Format("02 Jan 15:04") + ")"
+	if s.Partial {
+		info += "  ·  isi tidak lengkap"
+	}
+	return fmt.Sprintf("%s  %s", lipgloss.NewStyle().Bold(true).Render(s.Dir), lipgloss.NewStyle().Faint(true).Render(info))
 }
 
-// Implementasi list.Item
-func (s session) FilterValue() string { return s.Dir + " " + s.Rel + " " + s.Message }
-func (s session) Title() string {
-	return fmt.Sprintf("%s  %s", lipgloss.NewStyle().Bold(true).Render(s.Dir),
-		lipgloss.NewStyle().Faint(true).Render(s.Rel+"  ·  "+ago(s.Last)+" ("+s.Last.Local().Format("02 Jan 15:04")+")"))
-}
-func (s session) Description() string { return s.Message }
+// item membungkus session karena method Title milik list bentrok dengan field Title.
+type item struct{ session }
+
+func (i item) Title() string       { return heading(i.session) }
+func (i item) Description() string { return i.Message }
 
 func ago(t time.Time) string {
 	d := time.Since(t)
@@ -64,181 +61,264 @@ func ago(t time.Time) string {
 	}
 }
 
-type entry struct {
-	Type        string    `json:"type"`
-	Cwd         string    `json:"cwd"`
-	Timestamp   time.Time `json:"timestamp"`
-	IsMeta      bool      `json:"isMeta"`
-	IsSidechain bool      `json:"isSidechain"`
-	Message     struct {
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
+// syncedMsg dikirim setiap satu sumber selesai disinkronkan.
+type syncedMsg struct{ err error }
+
+type model struct {
+	ix       *index
+	l        list.Model
+	view     viewport.Model
+	input    textinput.Model
+	viewing  *session // percakapan yang sedang dibuka
+	typing   bool     // sedang mengetik kata cari
+	query    string   // hasil cari yang sedang tampil
+	pending  int      // sumber yang belum selesai
+	warnings []string
+	jump     string // folder tujuan, dicetak setelah TUI ditutup
+	w, h     int
 }
 
-var noise = []string{"<system-reminder", "<command-", "<local-command", "Caveat:", "[Request interrupted"}
-
-// text mengambil teks nyata dari content (string atau array block), mengabaikan tool_result & noise sistem.
-func text(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return clean(s)
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
-	}
-	for _, b := range blocks {
-		if b.Type == "text" {
-			if t := clean(b.Text); t != "" {
-				return t
-			}
-		}
-	}
-	return ""
+func newModel(ix *index) model {
+	l := list.New(nil, list.NewDefaultDelegate(), 0, 0)
+	l.SetStatusBarItemName("sesi", "sesi")
+	l.DisableQuitKeybindings()
+	bind := func(k, help string) key.Binding { return key.NewBinding(key.WithKeys(k), key.WithHelp(k, help)) }
+	extra := []key.Binding{bind("enter", "ke folder"), bind("v", "lihat"), bind("s", "cari teks"), bind("o", "file manager"), bind("q", "keluar")}
+	l.AdditionalShortHelpKeys = func() []key.Binding { return extra }
+	l.AdditionalFullHelpKeys = l.AdditionalShortHelpKeys
+	in := textinput.New()
+	in.Prompt = "Cari teks: "
+	m := model{ix: ix, l: l, input: in, view: viewport.New(0, 0), pending: len(sources)}
+	m.reload()
+	return m
 }
 
-func clean(s string) string {
-	s = strings.TrimSpace(s)
-	for _, n := range noise {
-		if strings.HasPrefix(s, n) {
-			return ""
-		}
-	}
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func trunc(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n]) + "…"
-	}
-	return s
-}
-
-func parse(path, home string) (session, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return session{}, false
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 256<<20)
-	s := session{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl")}
-	for sc.Scan() {
-		var e entry
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
-		}
-		if e.Cwd != "" && s.Cwd == "" {
-			s.Cwd = e.Cwd
-		}
-		if e.Type != "user" || e.IsMeta || e.IsSidechain {
-			continue
-		}
-		if t := text(e.Message.Content); t != "" {
-			s.Message, s.Last = trunc(t, 200), e.Timestamp
-		}
-	}
-	if s.Message == "" || s.Cwd == "" {
-		return s, false
-	}
-	s.Dir = filepath.Base(s.Cwd)
-	if rel, err := filepath.Rel(home, s.Cwd); err == nil && !strings.HasPrefix(rel, "..") {
-		s.Rel = "~/" + rel
-		if rel == "." {
-			s.Rel = "~"
-		}
+// reload mengisi ulang daftar dari index, mempertahankan sesi yang sedang dipilih.
+func (m *model) reload() tea.Cmd {
+	var ss []session
+	var err error
+	if m.query != "" {
+		ss, err = m.ix.search(m.query)
 	} else {
-		s.Rel = s.Cwd
+		ss, err = m.ix.sessions()
 	}
-	return s, true
+	if err != nil {
+		m.warnings = append(m.warnings, err.Error())
+	}
+	sel, _ := m.l.SelectedItem().(item)
+	items := make([]list.Item, len(ss))
+	at := -1
+	for i, s := range ss {
+		items[i] = item{s}
+		if s.Tool == sel.Tool && s.ID == sel.ID {
+			at = i
+		}
+	}
+	cmd := m.l.SetItems(items)
+	if at >= 0 && m.l.FilterState() == list.Unfiltered {
+		m.l.Select(at)
+	}
+	m.title()
+	return cmd
 }
 
-func load() []session {
-	home, _ := os.UserHomeDir()
-	files, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", "*.jsonl"))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	var out []session
-	for _, p := range files {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(p string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if s, ok := parse(p, home); ok {
-				mu.Lock()
-				out = append(out, s)
-				mu.Unlock()
-			}
-		}(p)
+func (m *model) title() {
+	t := "cchat"
+	if m.query != "" {
+		t += fmt.Sprintf(" · cari %q (esc: kembali)", m.query)
 	}
-	wg.Wait()
-	sort.Slice(out, func(i, j int) bool { return out[i].Last.After(out[j].Last) })
-	return out
+	if m.pending > 0 {
+		t += " · memperbarui…"
+	}
+	if n := len(m.warnings); n > 0 {
+		t += " · ⚠ " + oneLine(m.warnings[n-1], 60)
+	}
+	m.l.Title = t
 }
 
-type model struct{ l list.Model }
+func (m model) Init() tea.Cmd {
+	cmds := make([]tea.Cmd, len(sources))
+	for i, src := range sources {
+		cmds[i] = func() tea.Msg { return syncedMsg{m.ix.sync(src)} }
+	}
+	return tea.Batch(cmds...)
+}
 
-func (m model) Init() tea.Cmd { return nil }
+var (
+	userStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
+	botStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("5"))
+)
+
+func (m *model) render() {
+	ms, err := m.ix.messages(*m.viewing)
+	if err != nil {
+		m.view.SetContent(err.Error())
+		return
+	}
+	var b strings.Builder
+	wrap := lipgloss.NewStyle().Width(m.w)
+	for _, x := range ms {
+		head := botStyle.Render(m.viewing.Tool)
+		switch x.Role {
+		case "user":
+			head = userStyle.Render("kamu")
+		case "title":
+			head = userStyle.Render("judul")
+		}
+		if x.Time > 0 {
+			head += "  " + time.UnixMilli(x.Time).Format("02 Jan 15:04")
+		}
+		b.WriteString(head + "\n" + wrap.Render(x.Text) + "\n\n")
+	}
+	m.view.SetContent(b.String())
+}
+
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.l.SetSize(msg.Width, msg.Height)
-	case tea.KeyMsg:
-		if m.l.FilterState() != list.Filtering {
-			if sel, ok := m.l.SelectedItem().(session); ok {
-				switch msg.String() {
-				case "enter": // lanjutkan sesi di direktorinya
-					c := exec.Command("claude", "--resume", sel.ID)
-					c.Dir = sel.Cwd
-					return m, tea.ExecProcess(c, func(error) tea.Msg { return nil })
-				case "o": // buka direktori di Finder
-					openDir(sel.Cwd)
-					return m, nil
-				}
-			}
+		m.w, m.h = msg.Width, msg.Height
+		m.l.SetSize(msg.Width, msg.Height-1)
+		m.view.Width, m.view.Height = msg.Width, msg.Height-2
+		if m.viewing != nil {
+			m.render()
 		}
-		if msg.String() == "ctrl+c" || (msg.String() == "q" && m.l.FilterState() == list.Unfiltered) {
+		return m, nil
+	case syncedMsg:
+		m.pending--
+		if msg.err != nil {
+			m.warnings = append(m.warnings, msg.err.Error())
+		}
+		return m, m.reload()
+	case tea.KeyMsg:
+		k := msg.String()
+		if k == "ctrl+c" {
 			return m, tea.Quit
+		}
+		switch {
+		case m.viewing != nil:
+			if k == "q" || k == "esc" {
+				m.viewing = nil
+				return m, nil
+			}
+			if k == "enter" {
+				return m.goTo(m.viewing.Cwd)
+			}
+			var cmd tea.Cmd
+			m.view, cmd = m.view.Update(msg)
+			return m, cmd
+		case m.typing:
+			switch k {
+			case "enter":
+				m.typing, m.query = false, strings.TrimSpace(m.input.Value())
+				m.l.ResetFilter()
+				cmd := m.reload()
+				m.l.Select(0)
+				return m, cmd
+			case "esc":
+				m.typing = false
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		case m.l.FilterState() != list.Filtering:
+			sel, ok := m.l.SelectedItem().(item)
+			switch {
+			case k == "enter" && ok:
+				return m.goTo(sel.Cwd)
+			case k == "o" && ok:
+				openDir(sel.Cwd)
+				return m, nil
+			case k == "v" && ok:
+				m.viewing = &sel.session
+				m.render()
+				m.view.GotoBottom()
+				return m, nil
+			case k == "s":
+				m.typing = true
+				m.input.SetValue(m.query)
+				return m, m.input.Focus()
+			case k == "esc" && m.l.FilterState() == list.Unfiltered && m.query != "":
+				m.query = ""
+				return m, m.reload()
+			case (k == "q" || k == "esc") && m.l.FilterState() == list.Unfiltered:
+				return m, tea.Quit
+			}
 		}
 	}
 	var cmd tea.Cmd
 	m.l, cmd = m.l.Update(msg)
 	return m, cmd
 }
-func (m model) View() string { return m.l.View() }
 
-func main() {
+// goTo menutup TUI dengan folder tujuan, kecuali folder itu sudah tidak ada.
+func (m model) goTo(dir string) (tea.Model, tea.Cmd) {
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		m.viewing = nil
+		return m, m.l.NewStatusMessage("folder sudah tidak ada: " + dir)
+	}
+	m.jump = dir
+	return m, tea.Quit
+}
+
+func (m model) View() string {
+	if m.viewing != nil {
+		head := lipgloss.NewStyle().Bold(true).Render(oneLine(m.viewing.Dir+"  "+m.viewing.Title, max(m.w-2, 1)))
+		return head + "\n" + m.view.View() + "\n" + lipgloss.NewStyle().Faint(true).Render("↑/↓ gulir · enter ke folder · q kembali")
+	}
+	foot := ""
+	if m.typing {
+		foot = m.input.View()
+	}
+	return m.l.View() + "\n" + foot
+}
+
+func run() error {
 	plain := flag.Bool("print", false, "cetak sebagai teks, tanpa TUI")
 	ver := flag.Bool("version", false, "tampilkan versi")
 	flag.Parse()
 	if *ver {
 		fmt.Println("cchat", version)
-		return
+		return nil
 	}
-	sessions := load()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	ix, err := openIndex(home)
+	if err != nil {
+		return err
+	}
+	defer ix.db.Close()
+
 	if *plain {
-		for _, s := range sessions {
-			fmt.Printf("%-24s %-45s %s  %s\n", s.Dir, s.Rel, s.Last.Local().Format("2006-01-02 15:04"), trunc(s.Message, 80))
+		for _, src := range sources {
+			if err := ix.sync(src); err != nil {
+				fmt.Fprintln(os.Stderr, "peringatan:", err)
+			}
 		}
-		return
+		ss, err := ix.sessions()
+		for _, s := range ss {
+			fmt.Printf("%-11s %-24s %-45s %s  %s\n", s.Tool, s.Dir, s.Rel, s.Last.Local().Format("2006-01-02 15:04"), trunc(s.Message, 80))
+		}
+		return err
 	}
-	items := make([]list.Item, len(sessions))
-	for i, s := range sessions {
-		items[i] = s
+
+	// TUI digambar ke stderr supaya stdout hanya berisi folder tujuan: cd "$(cchat)"
+	lipgloss.SetDefaultRenderer(lipgloss.NewRenderer(os.Stderr))
+	userStyle, botStyle = userStyle.Renderer(lipgloss.DefaultRenderer()), botStyle.Renderer(lipgloss.DefaultRenderer())
+	res, err := tea.NewProgram(newModel(ix), tea.WithAltScreen(), tea.WithOutput(os.Stderr)).Run()
+	if err != nil {
+		return err
 	}
-	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
-	l.Title = fmt.Sprintf("Claude Code — %d sesi", len(sessions))
-	l.SetStatusBarItemName("sesi", "sesi")
-	extra := []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "resume di folder")), key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "buka di Finder"))}
-	l.AdditionalShortHelpKeys = func() []key.Binding { return extra }
-	l.AdditionalFullHelpKeys = l.AdditionalShortHelpKeys
-	if _, err := tea.NewProgram(model{l}, tea.WithAltScreen()).Run(); err != nil {
+	if dir := res.(model).jump; dir != "" {
+		fmt.Println(dir)
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

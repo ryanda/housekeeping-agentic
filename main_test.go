@@ -1,74 +1,56 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
-func raw(s string) json.RawMessage { return json.RawMessage(s) }
-
 func TestText(t *testing.T) {
-	cases := []struct {
-		name, in, want string
-	}{
-		{"string biasa", `"halo  dunia\n lagi"`, "halo dunia lagi"},
-		{"block text", `[{"type":"text","text":"  isi  pesan "}]`, "isi pesan"},
+	cases := []struct{ name, in, want string }{
+		{"string", `" halo dunia "`, "halo dunia"},
+		{"semua block text digabung", `[{"type":"text","text":"a"},{"type":"thinking","text":"x"},{"type":"text","text":"b"}]`, "a\nb"},
 		{"tool_result diabaikan", `[{"type":"tool_result","content":"x"}]`, ""},
-		{"block pertama noise, kedua valid", `[{"type":"text","text":"<system-reminder>x"},{"type":"text","text":"asli"}]`, "asli"},
-		{"system-reminder", `"<system-reminder>\nrahasia"`, ""},
-		{"command wrapper", `"<command-name>/model</command-name>"`, ""},
-		{"local-command", `"<local-command-stdout>ok"`, ""},
+		{"noise dilewati", `[{"type":"text","text":"<system-reminder>x"},{"type":"text","text":"asli"}]`, "asli"},
+		{"konteks IDE", `[{"type":"text","text":"<ide_opened_file>x"},{"type":"text","text":"asli"}]`, "asli"},
+		{"notifikasi task", `"<task-notification>x"`, ""},
+		{"tempelan tetap pesan user", `"<pasted_content>x"`, "<pasted_content>x"},
+		{"command", `"<command-name>/model</command-name>"`, ""},
 		{"caveat", `"Caveat: The messages below"`, ""},
 		{"interrupted", `"[Request interrupted by user]"`, ""},
 		{"JSON rusak", `{{`, ""},
-		{"kosong", `""`, ""},
 	}
 	for _, c := range cases {
-		if got := text(raw(c.in)); got != c.want {
+		if got := text(json.RawMessage(c.in)); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
 }
 
-func TestTrunc(t *testing.T) {
-	if got := trunc("abc", 5); got != "abc" {
-		t.Errorf("pendek: %q", got)
-	}
-	if got := trunc("abcdef", 3); got != "abc…" {
-		t.Errorf("panjang: %q", got)
-	}
-	// harus memotong per rune, bukan per byte
+func TestHelpers(t *testing.T) {
 	if got := trunc("日本語テキスト", 3); got != "日本語…" {
-		t.Errorf("multibyte: %q", got)
+		t.Errorf("trunc: %q", got)
 	}
-}
-
-func TestAgo(t *testing.T) {
-	now := time.Now()
-	cases := map[time.Duration]string{
-		10 * time.Second: "baru saja",
-		5 * time.Minute:  "5 mnt lalu",
-		3 * time.Hour:    "3 jam lalu",
-		50 * time.Hour:   "2 hari lalu",
+	if got := oneLine("a \x1b[31m b\n\tc", 50); got != "a [31m b c" {
+		t.Errorf("escape terminal harus dibuang: %q", got)
 	}
-	for d, want := range cases {
-		if got := ago(now.Add(-d)); got != want {
-			t.Errorf("%v: got %q, want %q", d, got, want)
+	for cwd, want := range map[string]string{"/h/x": "~", "/h/x/a/b": "~/a/b", "/h/xyz": "/h/xyz", "/opt": "/opt"} {
+		if got := relHome("/h/x", cwd); got != want {
+			t.Errorf("relHome(%s) = %q, want %q", cwd, got, want)
 		}
 	}
+	if got := ago(time.Now().Add(-50 * time.Hour)); got != "2 hari lalu" {
+		t.Errorf("ago: %q", got)
+	}
 }
 
-// fixture membangun satu baris jsonl.
-func line(typ, cwd, ts, content string, extra string) string {
-	return `{"type":"` + typ + `","cwd":"` + cwd + `","timestamp":"` + ts + `"` + extra +
-		`,"message":{"content":` + content + `}}` + "\n"
-}
-
-func writeFile(t *testing.T, path, body string) {
+func write(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
@@ -78,141 +60,254 @@ func writeFile(t *testing.T, path, body string) {
 	}
 }
 
-func TestParseLastUserMessage(t *testing.T) {
-	home := "/Users/x"
-	cwd := home + "/projects/app"
-	body := line("user", cwd, "2026-12-20T10:00:00Z", `"pesan pertama"`, "") +
-		line("assistant", cwd, "2026-12-20T10:01:00Z", `[{"type":"text","text":"jawaban claude"}]`, "") +
-		line("user", cwd, "2026-12-20T10:02:00Z", `[{"type":"tool_result","content":"out"}]`, "") +
-		line("user", cwd, "2026-12-20T10:03:00Z", `"<system-reminder>x"`, "") +
-		line("user", cwd, "2026-12-20T10:04:00Z", `"meta"`, `,"isMeta":true`) +
-		line("user", cwd, "2026-12-20T10:05:00Z", `"subagent"`, `,"isSidechain":true`) +
-		line("user", cwd, "2026-12-20T10:06:00Z", `"pesan terakhir user"`, "") +
-		line("assistant", cwd, "2026-12-20T10:07:00Z", `[{"type":"text","text":"balasan terakhir"}]`, "") +
-		"bukan json\n"
-	p := filepath.Join(t.TempDir(), "abc-123.jsonl")
-	writeFile(t, p, body)
-
-	s, ok := parse(p, home)
-	if !ok {
-		t.Fatal("parse gagal")
+func execDB(t *testing.T, path string, stmts ...string) {
+	t.Helper()
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s.Message != "pesan terakhir user" {
-		t.Errorf("Message = %q", s.Message)
-	}
-	if want := time.Date(2026, 12, 20, 10, 6, 0, 0, time.UTC); !s.Last.Equal(want) {
-		t.Errorf("Last = %v, want %v", s.Last, want)
-	}
-	if s.ID != "abc-123" || s.Dir != "app" || s.Rel != "~/projects/app" || s.Cwd != cwd {
-		t.Errorf("metadata salah: %+v", s)
-	}
-}
-
-func TestParseRelPath(t *testing.T) {
-	home := "/Users/x"
-	cases := map[string]string{
-		home:                 "~",
-		home + "/a/b":        "~/a/b",
-		"/opt/other":         "/opt/other",
-		"/Users/xyz/project": "/Users/xyz/project", // prefix mirip tapi bukan di bawah home
-	}
-	for cwd, want := range cases {
-		p := filepath.Join(t.TempDir(), "s.jsonl")
-		writeFile(t, p, line("user", cwd, "2026-12-20T10:00:00Z", `"hi"`, ""))
-		s, ok := parse(p, home)
-		if !ok || s.Rel != want {
-			t.Errorf("cwd %s: Rel = %q (ok=%v), want %q", cwd, s.Rel, ok, want)
+	defer db.Close()
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
 		}
 	}
 }
 
-func TestParseSkipsSessionsWithoutUserMessage(t *testing.T) {
-	dir := t.TempDir()
-	// hanya balasan assistant
-	a := filepath.Join(dir, "a.jsonl")
-	writeFile(t, a, line("assistant", "/x", "2026-12-20T10:00:00Z", `[{"type":"text","text":"hai"}]`, ""))
-	// tanpa cwd
-	b := filepath.Join(dir, "b.jsonl")
-	writeFile(t, b, `{"type":"user","timestamp":"2026-12-20T10:00:00Z","message":{"content":"hi"}}`+"\n")
-	// kosong
-	c := filepath.Join(dir, "c.jsonl")
-	writeFile(t, c, "")
-	for _, p := range []string{a, b, c, filepath.Join(dir, "tidak-ada.jsonl")} {
-		if _, ok := parse(p, "/Users/x"); ok {
-			t.Errorf("%s seharusnya dilewati", filepath.Base(p))
-		}
-	}
-}
-
-// Regresi: baris sangat panjang (mis. tool_result besar) tidak boleh menggagalkan scanner
-// sehingga pesan user sesudahnya hilang.
-func TestParseHandlesVeryLongLine(t *testing.T) {
-	cwd := "/Users/x/p"
-	big := strings.Repeat("a", 3<<20)
-	body := line("user", cwd, "2026-12-20T10:00:00Z", `"sebelum"`, "") +
-		line("assistant", cwd, "2026-12-20T10:01:00Z", `[{"type":"text","text":"`+big+`"}]`, "") +
-		line("user", cwd, "2026-12-20T10:02:00Z", `"sesudah baris besar"`, "")
-	p := filepath.Join(t.TempDir(), "big.jsonl")
-	writeFile(t, p, body)
-	s, ok := parse(p, "/Users/x")
-	if !ok || s.Message != "sesudah baris besar" {
-		t.Errorf("got %q ok=%v", s.Message, ok)
-	}
-}
-
-func TestParseTruncatesLongMessage(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "s.jsonl")
-	writeFile(t, p, line("user", "/x", "2026-12-20T10:00:00Z", `"`+strings.Repeat("z", 500)+`"`, ""))
-	s, _ := parse(p, "/")
-	if n := len([]rune(s.Message)); n != 201 { // 200 + "…"
-		t.Errorf("panjang = %d", n)
-	}
-}
-
-func TestLoadSortsAcrossProjects(t *testing.T) {
+// testHome menyiapkan HOME palsu dan index kosong.
+func testHome(t *testing.T) (string, *index) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	pr := filepath.Join(home, ".claude", "projects")
-	mk := func(proj, id, cwd, ts, msg string) {
-		writeFile(t, filepath.Join(pr, proj, id+".jsonl"), line("user", cwd, ts, `"`+msg+`"`, ""))
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AppData", filepath.Join(home, "appdata"))
+	t.Setenv("LocalAppData", filepath.Join(home, "localappdata"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	ix, err := openIndex(home)
+	if err != nil {
+		t.Fatal(err)
 	}
-	mk("-p-old", "s1", home+"/old", "2026-12-01T00:00:00Z", "lama")
-	mk("-p-new", "s2", home+"/new", "2026-12-25T00:00:00Z", "baru")
-	mk("-p-new", "s3", home+"/new", "2026-12-10T00:00:00Z", "tengah") // folder sama, sesi berbeda → muncul terpisah
-	writeFile(t, filepath.Join(pr, "-p-empty", "s4.jsonl"), "")
+	t.Cleanup(func() { ix.db.Close() })
+	return home, ix
+}
 
-	got := load()
+func syncAll(t *testing.T, ix *index) map[string]session {
+	t.Helper()
+	for _, src := range sources {
+		if err := ix.sync(src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ss, err := ix.sessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]session{}
+	for _, s := range ss {
+		out[s.Tool+"/"+s.ID] = s
+	}
+	return out
+}
+
+func claudeLine(typ, cwd, ts, content, extra string) string {
+	return `{"type":"` + typ + `","cwd":"` + cwd + `","timestamp":"` + ts + `"` + extra + `,"message":{"content":` + content + `}}` + "\n"
+}
+
+func TestClaude(t *testing.T) {
+	home, ix := testHome(t)
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := filepath.Join(home, ".claude", "projects", "p")
+	cwd := home + "/app"
+	const ts = "2026-12-20T10:00:00Z"
+	main := filepath.Join(pr, "s1.jsonl")
+	write(t, main, claudeLine("user", cwd, ts, `"pertama"`, "")+
+		claudeLine("user", cwd, ts, `[{"type":"tool_result","content":"out"}]`, "")+
+		claudeLine("user", cwd, ts, `"meta"`, `,"isMeta":true`)+
+		claudeLine("user", cwd, ts, `"subagent"`, `,"isSidechain":true`)+
+		claudeLine("user", cwd, "2026-12-20T10:06:00Z", `"terakhir"`, "")+
+		claudeLine("assistant", cwd, ts, `[{"type":"text","text":"`+strings.Repeat("a", 3<<20)+` jawaban kunci"}]`, "")+
+		"bukan json\n")
+	write(t, filepath.Join(pr, "arsip.jsonl"), claudeLine("user", cwd, ts, `"rahasia"`, ""))
+	write(t, filepath.Join(pr, "kosong.jsonl"), "")
+	meta := func(id, extra string) {
+		write(t, filepath.Join(cfg, "Claude", "claude-code-sessions", "a", "b", "local_"+id+".json"),
+			`{"cliSessionId":"`+id+`","cwd":"`+cwd+`","lastActivityAt":1000,"title":"judul `+id+`"`+extra+`}`)
+	}
+	meta("arsip", `,"isArchived":true`)
+	meta("hilang", "")
+	write(t, filepath.Join(home, ".claude", "history.jsonl"),
+		`{"sessionId":"lama","project":"`+cwd+`","timestamp":2000,"display":"prompt lama"}`+"\n"+
+			`{"sessionId":"lama","project":"`+cwd+`","timestamp":3000,"display":"/exit"}`+"\n"+
+			`{"sessionId":"s1","project":"`+cwd+`","timestamp":4000,"display":"tidak dipakai"}`+"\n")
+
+	got := syncAll(t, ix)
 	if len(got) != 3 {
-		t.Fatalf("len = %d, want 3", len(got))
+		t.Fatalf("sesi = %v", got)
 	}
-	for i, want := range []string{"baru", "tengah", "lama"} {
-		if got[i].Message != want {
-			t.Errorf("urutan[%d] = %q, want %q", i, got[i].Message, want)
+	if s := got["claude/s1"]; s.Message != "terakhir" || s.Partial || s.Dir != "app" || s.Rel != "~/app" {
+		t.Errorf("s1 = %+v", s)
+	}
+	if s := got["claude/hilang"]; !s.Partial || s.Message != "judul hilang" {
+		t.Errorf("hilang = %+v", s)
+	}
+	if s := got["claude/lama"]; !s.Partial || s.Message != "prompt lama" {
+		t.Errorf("lama = %+v", s)
+	}
+
+	find := func(q string, want int) {
+		t.Helper()
+		ss, err := ix.search(q)
+		if err != nil || len(ss) != want {
+			t.Errorf("search(%q) = %d hasil, err %v; want %d", q, len(ss), err, want)
 		}
 	}
-	if got[0].Rel != "~/new" {
-		t.Errorf("Rel = %q", got[0].Rel)
+	find("KUNCI", 1) // jawaban asisten, tidak peka huruf besar
+	find("ku", 1)    // lebih pendek dari trigram
+	find(`"); DROP`, 0)
+	find("%", 0)
+	find("rahasia", 0)
+	find("judul hilang", 1)
+
+	// inkremental: file berubah dibaca ulang, file hilang dibuang dari index dan FTS
+	write(t, main, claudeLine("user", cwd, "2026-12-21T10:00:00Z", `"pengganti"`, ""))
+	if s := syncAll(t, ix)["claude/s1"]; s.Message != "pengganti" {
+		t.Errorf("setelah ubah: %+v", s)
+	}
+	find("jawaban kunci", 0)
+	os.Remove(main)
+	meta("hilang", `,"isArchived":true`)
+	got = syncAll(t, ix)
+	if _, ok := got["claude/hilang"]; ok {
+		t.Error("sesi yang baru diarsipkan masih tampil")
+	}
+	find("pengganti", 0)
+}
+
+func TestPiAndCommandCode(t *testing.T) {
+	home, ix := testHome(t)
+	body := `{"type":"session","id":"abc","cwd":"/w","timestamp":"2026-12-20T10:00:00Z"}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-20T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"tanya"}]}}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-20T10:02:00Z","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-20T10:03:00Z","message":{"role":"user","meta":{"source":"background-agent:1"},"content":[{"type":"text","text":"otomatis"}]}}` + "\n"
+	write(t, filepath.Join(home, ".pi", "agent", "sessions", "d", "2026_abc.jsonl"), body)
+	cc := filepath.Join(home, ".commandcode", "projects", "d")
+	write(t, filepath.Join(cc, "u1.jsonl"), body)
+	write(t, filepath.Join(cc, "u1.checkpoints.jsonl"), body)
+	write(t, filepath.Join(cc, "u1.meta.json"), `{"title":"Judul"}`)
+
+	got := syncAll(t, ix)
+	if len(got) != 2 || got["pi/abc"].Message != "tanya" || got["commandcode/u1"].Title != "Judul" || got["commandcode/u1"].Message != "tanya" {
+		t.Errorf("got %+v", got)
 	}
 }
 
-func TestLoadEmptyHome(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	if got := load(); len(got) != 0 {
-		t.Errorf("len = %d, want 0", len(got))
+func TestOpencode(t *testing.T) {
+	home, ix := testHome(t)
+	execDB(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"),
+		`CREATE TABLE session (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_updated INT, time_archived INT)`,
+		`CREATE TABLE message (id TEXT, session_id TEXT, time_created INT, data TEXT)`,
+		`CREATE TABLE part (id TEXT, message_id TEXT, data TEXT)`,
+		`INSERT INTO session VALUES ('a',NULL,'/w','T',5,NULL),('sub','a','/w','T',5,NULL),('old',NULL,'/w','T',5,9)`,
+		`INSERT INTO message VALUES ('m1','a',1,'{"role":"user"}'),('m2','sub',1,'{"role":"user"}'),('m3','old',1,'{"role":"user"}')`,
+		`INSERT INTO part VALUES ('p1','m1','{"type":"text","text":"halo"}'),('p2','m1','{"type":"text","text":"sisipan","synthetic":true}'),
+			('p3','m2','{"type":"text","text":"sub"}'),('p4','m3','{"type":"text","text":"arsip"}')`)
+	got := syncAll(t, ix)
+	if len(got) != 1 || got["opencode/a"].Message != "halo" {
+		t.Errorf("got %+v", got)
 	}
 }
 
-func TestSessionListItem(t *testing.T) {
-	s := session{Dir: "app", Rel: "~/p/app", Message: "cari bug login", Last: time.Now()}
-	if s.Description() != "cari bug login" {
-		t.Errorf("Description = %q", s.Description())
+func TestCodex(t *testing.T) {
+	home, ix := testHome(t)
+	execDB(t, filepath.Join(home, ".codex", "state_5.sqlite"),
+		`CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, name TEXT, updated_at INT, updated_at_ms INT, archived INT, source TEXT)`,
+		`INSERT INTO threads VALUES ('a','/w','T',NULL,1,1000,0,'vscode'),('old','/w','T',NULL,1,1000,1,'vscode'),('sub','/w','T',NULL,1,1000,0,'{"subagent":1}')`)
+	execDB(t, filepath.Join(home, ".codex", "thread_history_1.sqlite"),
+		`CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, item_json TEXT, created_at_ms INT, rollout_ordinal INT)`,
+		`INSERT INTO thread_items VALUES ('a','userMessage','{"content":[{"type":"text","text":"tanya"}]}',1000,1),
+			('a','agentMessage','{"text":"jawab codex"}',2000,2),('old','userMessage','{"content":[{"type":"text","text":"x"}]}',1,1),
+			('sub','userMessage','{"content":[{"type":"text","text":"x"}]}',1,1)`)
+	got := syncAll(t, ix)
+	if len(got) != 1 || got["codex/a"].Message != "tanya" {
+		t.Errorf("got %+v", got)
 	}
-	for _, want := range []string{"app", "~/p/app", "cari bug login"} {
-		if !strings.Contains(s.FilterValue(), want) {
-			t.Errorf("FilterValue tidak memuat %q", want)
-		}
+	if ss, _ := ix.search("jawab codex"); len(ss) != 1 {
+		t.Errorf("jawaban tidak ter-index")
 	}
-	if !strings.Contains(s.Title(), "app") || !strings.Contains(s.Title(), "~/p/app") {
-		t.Errorf("Title = %q", s.Title())
+}
+
+func TestCursor(t *testing.T) {
+	home, ix := testHome(t)
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"cli", "ide", "old"} {
+		write(t, filepath.Join(home, ".cursor", "projects", "p", "agent-transcripts", id, id+".jsonl"),
+			`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>t</timestamp>\n<user_query>\nhalo `+id+`\n</user_query>"}]}}`+"\n"+
+				`{"role":"user","message":{"content":[{"type":"text","text":"<dynamic_tools>x</dynamic_tools>"}]}}`+"\n")
+	}
+	write(t, filepath.Join(home, ".cursor", "chats", "h", "cli", "meta.json"), `{"cwd":"/w","updatedAtMs":5}`)
+	head := `'{"workspaceIdentifier":{"uri":{"fsPath":"/w"}}}'`
+	execDB(t, filepath.Join(cfg, "Cursor", "User", "globalStorage", "state.vscdb"),
+		`CREATE TABLE composerHeaders (composerId TEXT, value TEXT, lastUpdatedAt INT, createdAt INT, isSubagent INT, isArchived INT)`,
+		`INSERT INTO composerHeaders VALUES ('ide',`+head+`,5,1,0,0),('old',`+head+`,5,1,0,1)`)
+	got := syncAll(t, ix)
+	if len(got) != 2 || got["cursor/cli"].Message != "halo cli" || got["cursor/ide"].Message != "halo ide" {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func press(m model, k string) (model, tea.Cmd) {
+	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+	switch k {
+	case "enter":
+		msg = tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		msg = tea.KeyMsg{Type: tea.KeyEsc}
+	}
+	res, cmd := m.Update(msg)
+	return res.(model), cmd
+}
+
+func TestTUI(t *testing.T) {
+	home, ix := testHome(t)
+	write(t, filepath.Join(home, ".claude", "projects", "p", "s1.jsonl"),
+		claudeLine("user", home, "2026-12-20T10:00:00Z", `"cari bug login"`, ""))
+	syncAll(t, ix)
+	m := newModel(ix)
+	res, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = res.(model)
+
+	m, _ = press(m, "v")
+	if m.viewing == nil || !strings.Contains(m.View(), "cari bug login") {
+		t.Fatalf("v tidak membuka percakapan:\n%s", m.View())
+	}
+	m, _ = press(m, "q")
+	m, _ = press(m, "s")
+	for _, r := range "tidakada" {
+		m, _ = press(m, string(r))
+	}
+	m, _ = press(m, "enter")
+	if m.query != "tidakada" || len(m.l.Items()) != 0 {
+		t.Errorf("cari: query=%q items=%d", m.query, len(m.l.Items()))
+	}
+	m, _ = press(m, "esc")
+	if m.query != "" || len(m.l.Items()) != 1 {
+		t.Fatalf("esc harus kembali ke daftar penuh")
+	}
+	m, cmd := press(m, "enter")
+	if m.jump != home || cmd == nil {
+		t.Errorf("jump = %q", m.jump)
+	}
+	m.jump = ""
+	res, _ = m.goTo(filepath.Join(home, "tidak-ada"))
+	if res.(model).jump != "" {
+		t.Error("folder hilang tidak boleh jadi tujuan")
 	}
 }
