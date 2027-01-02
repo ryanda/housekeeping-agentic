@@ -1,14 +1,10 @@
 # cchat
 
-TUI untuk melihat semua sesi chat Claude Code dari semua folder dalam satu daftar. Dibuat dengan Go dan [Bubble Tea](https://github.com/charmbracelet/bubbletea).
+TUI untuk melihat, mencari, dan loncat ke folder sesi agent coding dari semua folder dalam satu daftar. Dibuat dengan Go dan [Bubble Tea](https://github.com/charmbracelet/bubbletea).
 
-Setiap baris menampilkan:
-- nama direktori
-- path relatif dari `~`
-- waktu pesan user terakhir
-- awal pesan user terakhir
+Sumber: Claude Code (CLI, VS Code, Desktop), pi, commandcode, opencode, Codex, dan Cursor (CLI dan IDE).
 
-Sesi dari Claude Code CLI, ekstensi VS Code, dan tab Code di aplikasi Desktop ikut terbaca, karena ketiganya menyimpan sesi di `~/.claude/projects/`.
+Setiap baris menampilkan nama direktori, tool, path relatif dari `~`, waktu, dan awal pesan user terakhir. Sesi yang diarsipkan di aplikasinya tidak ditampilkan.
 
 ## Pemasangan
 
@@ -36,7 +32,7 @@ Platform yang tersedia: `darwin_arm64` (Mac M1+), `darwin_amd64` (Mac Intel), `l
 
 ### Dari source
 
-Butuh Go 1.27+ (sesuai `go.mod`).
+Butuh Go 1.26.4+ (sesuai `go.mod`).
 
 ```
 go build -o cchat .
@@ -53,28 +49,42 @@ Push tag `v*` memicu GitHub Actions: menjalankan test, membangun binary lima pla
 ## Pemakaian
 
 ```
-./cchat          # buka TUI
-./cchat -print   # cetak daftar sebagai teks
-./cchat -version # tampilkan versi
+cchat            # buka TUI
+cchat -print     # cetak daftar sebagai teks
+cchat -version   # tampilkan versi
 ```
 
 | Tombol | Aksi |
 |---|---|
 | `↑` `↓` / `j` `k` | pindah baris |
-| `/` | filter (nama, path, isi pesan) |
-| `enter` | `claude --resume <id>` di folder sesi tersebut |
+| `/` | filter daftar (tool, folder, judul, pesan terakhir) |
+| `s` | cari teks di semua percakapan (`esc` untuk kembali) |
+| `v` | lihat percakapan |
+| `enter` | keluar dan cetak folder sesi (lihat di bawah) |
 | `o` | buka folder di file manager (Finder / explorer / xdg-open) |
 | `q` / `ctrl+c` | keluar |
 
+### Loncat ke folder
+
+Program tidak bisa mengubah direktori shell, jadi tambahkan fungsi ini ke `~/.zshrc` atau `~/.bashrc`, lalu jalankan `cj`:
+
+```sh
+cj() { local d; d="$(command cchat)" && [ -n "$d" ] && cd "$d"; }
+```
+
 ## Cara kerja
 
-Program memindai `~/.claude/projects/*/*.jsonl`, mengambil `cwd` dan pesan user terakhir dari tiap file (mengabaikan `tool_result`, system reminder, dan subagent), lalu mengurutkan dari yang terbaru. Semuanya dibaca lokal; tidak ada data yang dikirim ke mana pun.
+Data tiap tool dibaca (read-only) lalu disalin ke index SQLite di folder cache user (`~/Library/Caches/cchat/index.db` di macOS, `~/.cache/cchat/` di Linux). TUI tampil dari index, lalu memperbaruinya di belakang layar; hanya sesi yang berubah yang dibaca ulang. Semuanya lokal, tidak ada data yang dikirim ke mana pun.
+
+Index hanya cache dan boleh dihapus kapan saja. Isinya salinan percakapan (permission `0600`). Run pertama bisa memakan puluhan detik.
 
 ## Batasan
 
-- Chat biasa di Claude Desktop dan sesi cloud tersimpan di server, jadi tidak muncul.
-- Path dikunci ke `~/.claude`; `CLAUDE_CONFIG_DIR` belum didukung.
-- Format `.jsonl` tidak didokumentasikan resmi dan bisa berubah antar versi Claude Code.
-- `enter` gagal bila foldernya sudah tidak ada.
+- Baru diuji di macOS. Lokasi data Cursor dan Claude Desktop di Linux/Windows belum diverifikasi.
+- Format data semua tool tidak didokumentasikan resmi dan bisa berubah antar versi.
+- Sesi Claude yang transcript-nya sudah terhapus tampil sebagai "isi tidak lengkap" (hanya judul dan/atau prompt). Claude Code menghapus transcript setelah 30 hari kecuali `cleanupPeriodDays` diubah.
+- Waktu sesi Cursor adalah aktivitas terakhir, bukan waktu pesan user terakhir.
+- Chat biasa di Claude Desktop atau ChatGPT dan sesi cloud tidak tersimpan di disk, jadi tidak muncul.
+- Path seperti `~/.claude` dikunci; `CLAUDE_CONFIG_DIR` dan sejenisnya belum didukung.
 - Aksi `o` di Linux butuh `xdg-open`.
 - Binary belum ditandatangani/notarize Apple, jadi macOS memunculkan peringatan Gatekeeper (lihat langkah `xattr` di atas).
